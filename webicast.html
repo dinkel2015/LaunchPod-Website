@@ -203,7 +203,22 @@
   .lpm-drawer-panel a{padding:16px 4px;font:500 17px 'Instrument Sans',sans-serif;color:#fff;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.08)}
   .lpm-drawer-panel a.lpm-bar-cta{margin-top:20px;justify-content:center;padding:15px 20px;font-size:15px;border:0;box-shadow:none}
   @keyframes lpmDrawerIn{0%{transform:translateX(28px);opacity:0}100%{transform:translateX(0);opacity:1}}
-  @media (prefers-reduced-motion:reduce){.lpm-drawer-panel{animation:none}}
+  .lpm-dd{position:relative;display:inline-flex}
+  .lpm-dd-top{display:inline-flex;align-items:center;gap:6px}
+  .lpm-dd-caret{display:inline-block;font-size:9px;opacity:.7;transition:transform .18s}
+  .lpm-dd-menu{position:absolute;top:100%;left:-22px;padding-top:16px;opacity:0;visibility:hidden;transform:translateY(-4px);transition:opacity .16s,transform .16s,visibility .16s;z-index:70}
+  .lpm-dd:hover .lpm-dd-menu,.lpm-dd:focus-within .lpm-dd-menu{opacity:1;visibility:visible;transform:none}
+  .lpm-dd:hover .lpm-dd-caret,.lpm-dd:focus-within .lpm-dd-caret{transform:rotate(180deg)}
+  .lpm-dd-panel{width:300px;padding:8px;border-radius:16px;background:#0d0a18;border:1px solid rgba(255,255,255,.12);box-shadow:0 24px 60px -12px rgba(0,0,0,.75);display:flex;flex-direction:column}
+  .lpm-bar-links .lpm-dd-panel a{display:flex;align-items:flex-start;gap:12px;padding:11px 14px;border-radius:10px;color:#fff}
+  .lpm-bar-links .lpm-dd-panel a:hover,.lpm-bar-links .lpm-dd-panel a:focus-visible{background:rgba(255,255,255,.06)}
+  .lpm-dd-panel i{flex:none;width:8px;height:8px;border-radius:50%;margin-top:6px}
+  .lpm-dd-panel b{display:block;font:600 14px 'Instrument Sans',sans-serif}
+  .lpm-dd-panel small{display:block;font:400 12.5px/1.4 'Instrument Sans',sans-serif;color:rgba(255,255,255,.55);margin-top:2px}
+  .lpm-bar-links .lpm-dd-all{border-bottom:1px solid rgba(255,255,255,.08);border-radius:10px 10px 0 0;margin-bottom:4px}
+  .lpm-drawer-panel a.lpm-drawer-sub{display:flex;align-items:center;gap:10px;padding:12px 4px 12px 20px;font-size:15px;color:rgba(255,255,255,.72);border-bottom-color:rgba(255,255,255,.05)}
+  .lpm-drawer-sub i{width:7px;height:7px;border-radius:50%}
+  @media (prefers-reduced-motion:reduce){.lpm-drawer-panel{animation:none}.lpm-dd-menu,.lpm-dd-caret{transition:none}}
   @media (max-width:1024px){
     .lpm-bar{padding:14px 16px}
     .lpm-bar-links,.lpm-bar-left+.lpm-bar-cta{display:none}
@@ -214,7 +229,7 @@
   <div class="lpm-bar-left">
     <a href="/" class="lpm-bar-logo" aria-label="LaunchPod Media home"><img src="/assets/lpm-logo.png" alt="LPM" width="41" height="26"></a>
     <nav class="lpm-bar-links" aria-label="Main">
-      <a href="/launch">Launch</a><a href="/pods">Pods</a><a href="/webicast" aria-current="page">Webicast</a><a href="/postcast">Postcast</a><a href="/resources">Resources</a>
+      <a href="/launch">Launch</a><div class="lpm-dd"><a href="/pods" class="lpm-dd-top">Pods <span class="lpm-dd-caret" aria-hidden="true">▾</span></a><div class="lpm-dd-menu"><div class="lpm-dd-panel"><a href="/pods" class="lpm-dd-all"><span><b>All Pods</b><small>Orbit, plus every add-on</small></span></a><a href="/production-pod"><i style="background:oklch(66% 0.15 258)"></i><span><b>Production</b><small>Video &amp; visual polish</small></span></a><a href="/boost-pod"><i style="background:#a480fa"></i><span><b>Boost</b><small>Paid growth on Meta, TikTok &amp; Instagram</small></span></a><a href="/web-pod"><i style="background:#12C8D8"></i><span><b>Web</b><small>SEO web content from every episode</small></span></a><a href="/social-pod"><i style="background:#FF2EA0"></i><span><b>Social</b><small>Short-form clips for every platform</small></span></a></div></div></div><a href="/webicast" aria-current="page">Webicast</a><a href="/postcast">Postcast</a><a href="/resources">Resources</a>
     </nav>
   </div>
   <a href="#pricing" class="lpm-bar-cta">Get started <span aria-hidden="true">→</span></a>
@@ -224,7 +239,7 @@
   <div class="lpm-drawer-scrim"></div>
   <nav class="lpm-drawer-panel" aria-label="Menu">
     <button type="button" class="lpm-drawer-close" aria-label="Close">✕</button>
-    <a href="/launch">Launch</a><a href="/pods">Pods</a><a href="/webicast">Webicast</a><a href="/postcast">Postcast</a><a href="/resources">Resources</a>
+    <a href="/launch">Launch</a><a href="/pods">Pods</a><a href="/production-pod" class="lpm-drawer-sub"><i style="background:oklch(66% 0.15 258)"></i>Production</a><a href="/boost-pod" class="lpm-drawer-sub"><i style="background:#a480fa"></i>Boost</a><a href="/web-pod" class="lpm-drawer-sub"><i style="background:#12C8D8"></i>Web</a><a href="/social-pod" class="lpm-drawer-sub"><i style="background:#FF2EA0"></i>Social</a><a href="/webicast">Webicast</a><a href="/postcast">Postcast</a><a href="/resources">Resources</a>
     <a href="#pricing" class="lpm-bar-cta">Get started →</a>
   </nav>
 </div>
