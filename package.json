@@ -4,8 +4,10 @@
   "type": "module",
   "description": "Serverless functions for the LaunchPod Media client portal. The site itself is static HTML; this package exists only for /api.",
   "scripts": {
-    "test": "node --test api/_lib/*.test.mjs && node scripts/build-content.mjs --check && node scripts/pod-pricing.mjs --check",
+    "test": "node --test api/_lib/*.test.mjs && node scripts/build-content.mjs --check && node scripts/site-pricing.mjs --check",
     "build:content": "node scripts/build-content.mjs",
+    "pricing": "node scripts/site-pricing.mjs",
+    "check:propdoc": "node scripts/check-propdoc-pricing.mjs",
     "e2e": "node --env-file=.env scripts/e2e.mjs"
   },
   "dependencies": {

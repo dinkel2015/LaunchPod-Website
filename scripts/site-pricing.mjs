@@ -1,15 +1,18 @@
 /* =====================================================================
-   Pod pricing blocks on the bundled marketing pages.
+   Every price the marketing site shows.
 
-     node scripts/pod-pricing.mjs           rewrite the blocks
-     node scripts/pod-pricing.mjs --check   fail if any block is stale
+     node scripts/site-pricing.mjs           rewrite the blocks
+     node scripts/site-pricing.mjs --check   fail if any block is stale
 
-   The four Pod pages and the /pods cards show prices. Those prices are
-   generated here from PRICING in api/_lib/pricing.js (what checkout
-   actually charges), never typed by hand, so the site can't advertise a
-   number the portal won't charge. Each block sits between
-   <!-- pod-pricing:NAME --> and <!-- /pod-pricing:NAME --> inside the
-   page's JSON-escaped bundle template. `npm test` runs --check.
+   The Pod pages, /pods, Launch, Postcast and Webicast all quote prices.
+   They are generated here from PRICING in api/_lib/pricing.js (what
+   checkout actually charges), never typed by hand, so the site can't
+   advertise a number the portal won't charge. Each block sits between
+   <!-- site-pricing:NAME --> and <!-- /site-pricing:NAME --> (or the
+   same names as JS block comments inside a script), within the page's
+   JSON-escaped bundle template or, for webicast.html, the plain page.
+   `npm test` runs --check. PropDoc keeps its own copy in
+   config/pricing.ts and must be changed by hand to match.
 
    A template change means the prerendered copy is stale too: re-run
    node scripts/prerender-bundles.mjs <page> afterwards.
@@ -165,20 +168,53 @@ export const BLOCKS = {
   "from-boost": () => fromLine("boost", `${usd(FROM.boost)}<span style="font:400 13px 'Instrument Sans';color:rgba(255,255,255,.5)">/mo + ad spend</span>`),
 };
 
+/* Prices quoted elsewhere on the site, outside the Pod pages. */
+const LAUNCH_FROM = min(PRICING.LAUNCH_EPISODE_OPTIONS.map((n) => PRICING.LAUNCH_BASE_PRICES[n])) * min(Object.values(PRICING.LAUNCH_LENGTH_MULTIPLIERS));
+const ORBIT_FROM = min(Object.values(PRICING.ORBIT_TIERS).map((t) => t.monthly)) + Math.min(0, ...Object.values(PRICING.HOST_ADDERS));
+// The Launch card's three prices are for 45-minute episodes (multiplier 1).
+const LAUNCH_CARD_LENGTH = Number(Object.keys(PRICING.LAUNCH_LENGTH_MULTIPLIERS).find((k) => PRICING.LAUNCH_LENGTH_MULTIPLIERS[k] === 1));
+const unit = (t) => `<span style="font:400 12px 'Instrument Sans';color:rgba(255,255,255,.5)">${t}</span>`;
+const rowPrice = (text) => `<span style="font:600 18px 'Space Grotesk',sans-serif;white-space:nowrap">${text}</span>`;
+
+Object.assign(BLOCKS, {
+  "launch-orbit": () => rowPrice(`from ${usd(ORBIT_FROM)}${unit("/mo")}`),
+  "launch-web": () => rowPrice(`from ${usd(FROM.web)}${unit("/mo")}`),
+  "launch-production": () => rowPrice(`from ${usd(FROM.production)}${unit("/episode")}`),
+  "launch-social": () => rowPrice(`from ${usd(FROM.social)}${unit("/mo")}`),
+  "launch-boost": () => rowPrice(`from ${usd(FROM.boost)}${unit("/mo + ads")}`),
+  "launch-from": () => usd(LAUNCH_FROM),
+  "launch-card-length": () => String(LAUNCH_CARD_LENGTH),
+  "launch-prices": () => `const prices = { ${PRICING.LAUNCH_EPISODE_OPTIONS.map((n) => `${n}: ${PRICING.LAUNCH_BASE_PRICES[n]}`).join(", ")} };`,
+  ...Object.fromEntries(PRICING.LAUNCH_EPISODE_OPTIONS.map((n) => [`launch-${n}`, () => usd(PRICING.LAUNCH_BASE_PRICES[n])])),
+  "postcast-price": () => `${usd(PRICING.POSTCAST_MONTHLY)} / MONTH`,
+  "webicast-from": () => usd(PRICING.WEBICAST.BASE),
+  "webicast-calc": () => `var PRICING = { base: ${PRICING.WEBICAST.BASE}, baseEpisodes: ${PRICING.WEBICAST.BASE_EPISODES}, perExtraEpisode: ${PRICING.WEBICAST.PER_EXTRA_EPISODE}, customAbove: ${PRICING.WEBICAST.MAX_EPISODES} };`,
+});
+
+/* bundle: true means the blocks live inside the JSON-escaped template. */
 export const PAGES = {
-  "web-pod.html": ["web"],
-  "production-pod.html": ["production"],
-  "social-pod.html": ["social"],
-  "boost-pod.html": ["boost"],
-  "pods.html": ["from-production", "from-boost", "from-web", "from-social"],
+  "web-pod.html": { bundle: true, blocks: ["web"] },
+  "production-pod.html": { bundle: true, blocks: ["production"] },
+  "social-pod.html": { bundle: true, blocks: ["social"] },
+  "boost-pod.html": { bundle: true, blocks: ["boost"] },
+  "pods.html": { bundle: true, blocks: ["from-production", "from-boost", "from-web", "from-social"] },
+  "launch.html": { bundle: true, blocks: ["launch-orbit", "launch-web", "launch-production", "launch-social", "launch-boost", "launch-from", "launch-card-length", "launch-prices", "launch-8", "launch-10", "launch-12"] },
+  "postcast.html": { bundle: true, blocks: ["postcast-price"] },
+  "webicast.html": { bundle: false, blocks: ["webicast-from", "webicast-calc"] },
 };
 
+/* A block is marked with HTML comments, or with JS comments when it sits
+   inside a script. */
 export function stampTemplate(tpl, names) {
   for (const name of names) {
-    const open = `<!-- pod-pricing:${name} -->`, close = `<!-- /pod-pricing:${name} -->`;
-    const s = tpl.indexOf(open), e = tpl.indexOf(close);
-    if (s < 0 || e < s) throw new Error(`pod-pricing:${name} markers not found`);
-    tpl = tpl.slice(0, s + open.length) + BLOCKS[name]() + tpl.slice(e);
+    let done = false;
+    for (const [open, close] of [[`<!-- site-pricing:${name} -->`, `<!-- /site-pricing:${name} -->`], [`/* site-pricing:${name} */`, `/* /site-pricing:${name} */`]]) {
+      const s = tpl.indexOf(open), e = tpl.indexOf(close);
+      if (s < 0 || e < s) continue;
+      tpl = tpl.slice(0, s + open.length) + BLOCKS[name]() + tpl.slice(e);
+      done = true;
+    }
+    if (!done) throw new Error(`site-pricing:${name} markers not found`);
   }
   return tpl;
 }
@@ -186,16 +222,16 @@ export function stampTemplate(tpl, names) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const check = process.argv.includes("--check");
   const stale = [];
-  for (const [file, names] of Object.entries(PAGES)) {
+  for (const [file, { bundle, blocks }] of Object.entries(PAGES)) {
     const path = join(ROOT, file);
     const html = await readFile(path, "utf8");
-    const next = replaceTemplate(html, stampTemplate(decodeTemplate(html), names));
+    const next = bundle ? replaceTemplate(html, stampTemplate(decodeTemplate(html), blocks)) : stampTemplate(html, blocks);
     if (next === html) continue;
     if (check) stale.push(file);
     else { await writeFile(path, next); console.log(`updated ${file}`); }
   }
   if (stale.length) {
-    console.error(`Pod pricing is out of date with api/_lib/pricing.js in: ${stale.join(", ")}\nRun: node scripts/pod-pricing.mjs, then node scripts/prerender-bundles.mjs <page>`);
+    console.error(`Site pricing is out of date with api/_lib/pricing.js in: ${stale.join(", ")}\nRun: node scripts/site-pricing.mjs, then node scripts/prerender-bundles.mjs <page>`);
     process.exit(1);
   }
 }

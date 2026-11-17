@@ -264,7 +264,7 @@
       <h1>You already made the show. <span>Let's publish it.</span></h1>
       <p class="lede">Send us a webinar you've already run. We turn it into polished podcast episodes, about one for every 10–15 minutes of content, and put them on Apple, Spotify, and everywhere else people listen.</p>
       <div class="hero-actions">
-        <a href="#pricing" class="btn btn-light">Get started from $1,000/mo</a>
+        <a href="#pricing" class="btn btn-light">Get started from <!-- site-pricing:webicast-from -->$1,000<!-- /site-pricing:webicast-from -->/mo</a>
         <a href="#how" class="link">See how it works</a>
       </div>
       <div class="checks">
@@ -449,7 +449,7 @@
 (function () {
   /* Pricing for the on-page calculator. Must match PRICING.WEBICAST in
      api/_lib/pricing.js and portal.html, which is what checkout charges. */
-  var PRICING = { base: 1000, baseEpisodes: 2, perExtraEpisode: 250, customAbove: 12 };
+  /* site-pricing:webicast-calc */var PRICING = { base: 1000, baseEpisodes: 2, perExtraEpisode: 250, customAbove: 12 };/* /site-pricing:webicast-calc */
   var WATCH_RATE = 0.61; // Contrast 2026: 61% of registrants watch live or on demand
 
   var state = { len: 60, freq: 1, cad: "weekly", calculated: false };
