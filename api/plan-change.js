@@ -11,6 +11,7 @@
 import { validateSelection, computePricing, ValidationError } from "./_lib/pricing.js";
 import { serviceClient, requireUser } from "./_lib/supabase.js";
 import { planChangeEffectiveAt, parseDate, toDateString } from "./_lib/billing.js";
+import { notifyTeam } from "./_lib/clickup.js";
 import { json, fail, methodGuard, readBody } from "./_lib/http.js";
 
 export default async function handler(req, res) {
@@ -41,7 +42,7 @@ export default async function handler(req, res) {
     // else's plan even by guessing a subscription id.
     const { data: sub, error: subErr } = await db
       .from("subscriptions")
-      .select("id, selection, recurring_cents, billing_anchor, status")
+      .select("id, path, selection, recurring_cents, billing_anchor, status, cancel_effective_on")
       .eq("client_id", user.id)
       .eq("status", "active")
       .order("created_at", { ascending: false })
@@ -49,8 +50,28 @@ export default async function handler(req, res) {
       .maybeSingle();
     if (subErr) throw subErr;
     if (!sub) return json(res, 404, { error: "No active subscription to change" });
+    if (sub.cancel_effective_on) {
+      return json(res, 409, { error: "Your contract is set to end. Withdraw the cancellation first if you'd like to change your plan." });
+    }
 
-    /* A plan change is priced without any promo: promo codes are a
+    /* A plan change adjusts Orbit and Pods within the package the client
+       bought. It never switches package type, and it never touches the
+       one-time Launch build, which was paid for at checkout. */
+    if (selection.path !== sub.path) {
+      return json(res, 400, { error: "To switch to a different kind of package, contact your account manager." });
+    }
+    selection = {
+      ...selection,
+      launch: sub.selection.launch,
+      webicast: sub.path === "webicast" ? selection.webicast : sub.selection.webicast,
+      // The partner/employee discount from the client's proposal belongs to
+      // their contract, so it carries into the new plan. Taken from the
+      // stored subscription, never from the request.
+      proposalDiscounts: sub.selection.proposalDiscounts || [],
+    };
+
+    /* A plan change is priced without any promo code (a proposal's
+       partner/employee discount, above, is not a promo code): promo codes are a
        signup-time incentive tied to the original checkout, and carrying
        one silently into a new plan would discount a package it was never
        issued for. */
@@ -84,6 +105,12 @@ export default async function handler(req, res) {
       .select("id, effective_at")
       .single();
     if (insertErr) throw insertErr;
+
+    const { data: client } = await db.from("clients").select("name, company, email").eq("id", user.id).maybeSingle();
+    await notifyTeam({
+      name: `Plan change: ${client?.company || user.email} (effective ${change.effective_at})`,
+      description: `${client?.company || "A client"} (${client?.name || ""} · ${client?.email || user.email}) changed their plan in the client portal.\n\n- From $${(sub.recurring_cents / 100).toLocaleString("en-US")}/mo to $${(price.recurringCents / 100).toLocaleString("en-US")}/mo\n- Takes effect ${change.effective_at} (start of the next production cycle at least 30 days out)`,
+    });
 
     return json(res, 200, {
       planChangeId: change.id,

@@ -36,7 +36,7 @@ export default async function handler(req, res) {
 
   const { data: due, error } = await db
     .from("subscriptions")
-    .select("id, client_id, path, selection, recurring_cents, billing_anchor, next_charge_on, square_customer_id, square_card_id")
+    .select("id, client_id, path, selection, recurring_cents, billing_anchor, next_charge_on, square_customer_id, square_card_id, cancel_effective_on")
     .eq("status", "active")
     .lte("next_charge_on", todayStr);
 
@@ -45,8 +45,20 @@ export default async function handler(req, res) {
     return json(res, 500, { error: "Could not load due subscriptions" });
   }
 
+  results.canceled = [];
+
   for (const sub of due ?? []) {
     try {
+      /* ---- a contract ending: the first cycle on or after the end of
+         the 30-day notice is not billed, and the package closes. ---- */
+      if (sub.cancel_effective_on && sub.next_charge_on >= sub.cancel_effective_on) {
+        await db.from("subscriptions")
+          .update({ status: "canceled", canceled_at: new Date().toISOString() })
+          .eq("id", sub.id);
+        results.canceled.push({ id: sub.id, effectiveOn: sub.cancel_effective_on });
+        continue;
+      }
+
       if (!sub.square_card_id || !sub.square_customer_id) {
         results.skipped.push({ id: sub.id, reason: "no card on file" });
         continue;
@@ -68,7 +80,12 @@ export default async function handler(req, res) {
         selection = change.to_selection;
         // Re-derive rather than trusting the stored figure, so a pricing
         // change between request and effective date is picked up.
-        recurringCents = computePricing(validateSelection(selection), null).recurringCents;
+        // A proposal's partner/employee discount is part of the contract,
+        // so it is carried from the stored selection (unlike promo codes).
+        recurringCents = computePricing(
+          validateSelection(selection, { proposalDiscounts: selection.proposalDiscounts || [] }),
+          null,
+        ).recurringCents;
 
         await db.from("subscriptions")
           .update({ selection, recurring_cents: recurringCents })
@@ -144,6 +161,7 @@ export default async function handler(req, res) {
     failed: results.failed.length,
     applied_changes: results.applied_changes.length,
     skipped: results.skipped.length,
+    canceled: results.canceled.length,
   });
 
   return json(res, 200, results);

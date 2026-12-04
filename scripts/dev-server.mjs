@@ -20,6 +20,9 @@ const routes = {
   "/api/config": (await import("../api/config.js")).default,
   "/api/checkout": (await import("../api/checkout.js")).default,
   "/api/plan-change": (await import("../api/plan-change.js")).default,
+  "/api/proposal": (await import("../api/proposal.js")).default,
+  "/api/contract": (await import("../api/contract.js")).default,
+  "/api/account": (await import("../api/account.js")).default,
   "/api/promo/validate": (await import("../api/promo/validate.js")).default,
   "/api/clickup/provision": (await import("../api/clickup/provision.js")).default,
   "/api/billing/charge-cycle": (await import("../api/billing/charge-cycle.js")).default,
@@ -43,6 +46,7 @@ createServer(async (req, res) => {
     for await (const c of req) chunks.push(c);
     const raw = Buffer.concat(chunks).toString();
     req.body = raw ? JSON.parse(raw) : {};
+    req.query = Object.fromEntries(url.searchParams); // Vercel provides this
 
     res.status = (c) => { res.statusCode = c; return res; };
     res.send = (b) => { res.end(b); return res; };

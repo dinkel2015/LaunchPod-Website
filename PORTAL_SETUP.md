@@ -258,3 +258,53 @@ the lists the package path needs — `Onboarding` + `PostCast` for a Postcast
 client, plus `SEO Optimization` when the Web Pod is on — matching how the real
 Doba and SubBase folders are laid out. It just cannot carry across the template's
 tasks or dashboard widgets.
+
+## Proposals, Orbit-only packages, plan changes and ending a contract (2026-12)
+
+**Proposal links.** `/portal?proposal=<PropDoc id>` opens checkout with the
+package exactly as proposed (`GET /api/proposal` reads PropDoc's public
+`proposals` table and maps it in `api/_lib/proposal.js`). Name and company
+are prefilled; the client can adjust anything, creates their account at
+checkout, signs the TOS and pays. PropDoc's "Get Started" button on every
+proposal (Launch/Orbit, Webicast, Postcast) links here via
+`proposalCheckoutUrl()` in PropDoc's `config/copy.ts`. Webicast and Postcast
+proposals map to their own paths, never to Orbit. `npm run check:propdoc`
+now also runs PropDoc's own calculator over every proposal shape and fails
+if checkout would charge anything other than the proposed price (Boost ad
+spend aside: it is a passthrough budget PropDoc leaves out of its totals,
+and the portal prefills $500 the client can change).
+
+**Proposal discounts.** Partner referral / employee discounts written into
+a proposal are honoured at checkout: `selection.proposalDiscounts`, which
+`validateSelection` only ever takes from server code (checkout re-reads the
+proposal from PropDoc; plan changes and the billing cron carry it from the
+stored subscription). Whatever the browser sends there is dropped. It only
+applies if the client keeps the kind of package proposed (Launch and
+Orbit-only count as one), and a promo code can't be stacked on top. This is
+safe only because PropDoc no longer lets anyone but its own server write a
+proposal — see PropDoc's `supabase/lock-writes.sql`.
+
+**Orbit-only path (`orbit`).** Orbit + Pods with no Launch, for shows that
+already exist. Billed monthly from day one (first month at checkout).
+Checkout only accepts it with a `proposalId` whose proposal has Launch
+turned off, so the public site still requires Launch. TOS for this path is
+the Orbit language minus the two Launch-only clauses (`launchOnly: true`).
+
+**Plan changes from the dashboard.** "Change plan or add Pods" walks Orbit
+tier → Pods → review and calls `/api/plan-change` (it no longer re-runs
+checkout). Package type and the Launch build are locked; changes land at the
+next cycle ≥30 days out, per the TOS. The dashboard shows the pending change.
+Checkout now refuses a second package for a client who already has one.
+
+**Ending a contract.** Dashboard → "Account & billing settings" (small link
+at the bottom) → "Manage contract" → a "change your plan instead" screen →
+reason + type END. `/api/contract` records it (`cancellation_requests` +
+`subscriptions.cancel_*`), effective 30 days out; the billing cron closes
+the package on the first cycle on/after that date. Clients can withdraw
+before then. Launch clients can't end during the Launch Package; Audit has
+nothing to end. The account screen also shows the TOS the client signed.
+
+**Team alerts.** Plan changes and cancellations create a ClickUp task in the
+list named by `CLICKUP_ALERTS_LIST_ID` (set it in Vercel; unset = logged only).
+
+**Migration 0007** must be applied before this deploys.

@@ -119,7 +119,7 @@ function* everySelection() {
   const webicastOptions = everyWebicastPlan().filter((w) => webicastEpisodes(w) <= P.WEBICAST.MAX_EPISODES);
   let n = 0;
 
-  for (const path of ["launch", "postcast", "webicast", "audit"]) {
+  for (const path of ["launch", "orbit", "postcast", "webicast", "audit"]) {
     for (const episodes of P.LAUNCH_EPISODE_OPTIONS) {
       for (const lengthMin of P.EPISODE_LENGTHS) {
         for (const scripting of [false, true]) {
@@ -179,6 +179,35 @@ test("server computePricing matches portal.html across every option combination"
   }
   assert.ok(checked > 100000, `expected a broad sweep, only checked ${checked}`);
   console.log(`    compared ${checked.toLocaleString()} selections`);
+});
+
+test("proposal discounts price the same on the server and in portal.html", () => {
+  let checked = 0;
+  for (const proposalDiscounts of [["partner_referral"], ["employee"], ["partner_referral", "employee"]]) {
+    for (const paymentPlan of ["monthly", "full_year"]) {
+      for (const path of ["launch", "orbit", "postcast", "webicast"]) {
+        const sel = {
+          path, paymentPlan,
+          launch: { episodes: 10, lengthMin: 60, scripting: false, location: "lpm" },
+          orbit: { tier: "standard", voice: "2" },
+          pods: {
+            web: { enabled: true, freq: "4", transcripts: true, embeddedPlayers: false, embeddedVideo: false, blogLength: "801" },
+            social: { enabled: true, clips: 6 },
+            production: { enabled: true, freq: 4 },
+            boost: { enabled: true, adsPerMo: 2, adSpend: 500 },
+          },
+          webicast: { webinarMinutes: 60, webinarsPerMonth: 2, releaseCadence: "weekly" },
+        };
+        const mine = serverCompute(validateSelection(sel, { proposalDiscounts }), null);
+        const theirs = clientCompute({ ...sel, proposalDiscounts }, paymentPlan, null);
+        assert.equal(mine.recurringTotal, theirs.recurringTotal, `${path} ${paymentPlan} ${proposalDiscounts}`);
+        assert.equal(mine.chargedToday, theirs.chargedToday, `${path} ${paymentPlan} ${proposalDiscounts}`);
+        assert.ok(mine.recurringTotal < serverCompute(validateSelection(sel), null).recurringTotal);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 24);
 });
 
 test("percent promo codes reproduce the portal's additive stacking", () => {

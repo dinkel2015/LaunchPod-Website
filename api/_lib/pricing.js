@@ -92,12 +92,24 @@ export function webicastMonthly(wc) {
   return W.BASE + Math.max(0, webicastEpisodes(wc) - W.BASE_EPISODES) * W.PER_EXTRA_EPISODE;
 }
 
-export const PACKAGE_PATHS = ["launch", "postcast", "webicast", "audit"];
+/* "orbit" is Orbit (plus any Pods) with no Launch package — for a client
+   whose show already exists. It is only reachable from a PropDoc proposal
+   that left Launch out: checkout refuses it without one (see
+   api/_lib/proposal.js), so a stranger cannot skip Launch by editing a URL. */
+export const PACKAGE_PATHS = ["launch", "orbit", "postcast", "webicast", "audit"];
+
+/* Paths that carry an Orbit retainer. */
+export const ORBIT_PATHS = ["launch", "orbit"];
 
 /* Only these two DISCOUNTS keys are selectable as a *payment plan*. The
    other two exist as promo-style discounts and must not be settable by
    choosing a payment plan. */
 export const PAYMENT_PLANS = ["monthly", "full_year", "six_months"];
+
+/* The other two DISCOUNTS keys. A client can never choose these: they
+   arrive only from a PropDoc proposal the LPM team wrote, which the
+   server re-reads at checkout (see api/_lib/proposal.js). */
+export const PROPOSAL_DISCOUNTS = ["partner_referral", "employee"];
 
 const lengthBucket = (len) => (len >= 90 ? "90plus" : String(len));
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -117,7 +129,7 @@ export class ValidationError extends Error {
    `undefined * undefined = NaN`, and NaN propagates silently to a $0
    charge. Returns a normalized copy; never mutates the input.
    --------------------------------------------------------------------- */
-export function validateSelection(raw) {
+export function validateSelection(raw, { proposalDiscounts = [] } = {}) {
   if (!raw || typeof raw !== "object") throw new ValidationError("selection missing");
 
   const path = raw.path;
@@ -229,6 +241,11 @@ export function validateSelection(raw) {
     },
     webicast,
     paymentPlan: raw.paymentPlan,
+    /* Never read from `raw`: whatever the browser sends here is dropped.
+       Only server code that has looked the proposal up (checkout), or
+       that is carrying forward a stored selection (plan changes, the
+       billing cron), passes it in. */
+    proposalDiscounts: PROPOSAL_DISCOUNTS.filter((k) => proposalDiscounts.includes(k)),
   };
 }
 
@@ -265,7 +282,7 @@ export function computePricing(sel, promo = null) {
                      : 0;
   const entryOneTime = path === "audit" ? PRICING.AUDIT_PRICE_DEFAULT : 0;
 
-  const orbitMonthly = path === "launch"
+  const orbitMonthly = ORBIT_PATHS.includes(path)
     ? PRICING.ORBIT_TIERS[sel.orbit.tier].monthly + PRICING.HOST_ADDERS[sel.orbit.voice]
     : 0;
 
@@ -299,6 +316,13 @@ export function computePricing(sel, promo = null) {
   const planDiscountRate = (PRICING.DISCOUNTS.find((d) => d.key === sel.paymentPlan) || {}).rate || 0;
   const planDiscountAmt = discountable * planDiscountRate;
 
+  // Partner/employee discounts from the proposal the package came from.
+  // They stack the way PropDoc stacks them: additive rates on the same base.
+  const proposalRate = PRICING.DISCOUNTS
+    .filter((d) => (sel.proposalDiscounts || []).includes(d.key))
+    .reduce((sum, d) => sum + d.rate, 0);
+  const proposalDiscountAmt = discountable * proposalRate;
+
   // Promo comes from the DB, not from PRICING.DISCOUNTS. percent codes
   // store basis points; flat codes store cents.
   let promoDiscountAmt = 0;
@@ -311,12 +335,12 @@ export function computePricing(sel, promo = null) {
   // Discounts stack additively (matching the portal preview), but can
   // never exceed the discountable base — otherwise a generous flat code
   // on a small package produces a negative charge.
-  const discAmount = Math.min(planDiscountAmt + promoDiscountAmt, discountable);
+  const discAmount = Math.min(planDiscountAmt + proposalDiscountAmt + promoDiscountAmt, discountable);
 
   const recurringTotal = orbitMonthly + discountable - discAmount + boostAdSpend;
   const chargedToday = path === "launch"
     ? launchTotal
-    : entryOneTime + entryMonthly + webMonthly + socialMonthly + productionMonthly + boostMgmt - discAmount + boostAdSpend;
+    : entryOneTime + orbitMonthly + entryMonthly + webMonthly + socialMonthly + productionMonthly + boostMgmt - discAmount + boostAdSpend;
 
   return {
     launchTotal, entryMonthly, entryOneTime, orbitMonthly,

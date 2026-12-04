@@ -158,6 +158,13 @@ const state = {
   loginEmail: "", loginPassword: "", loginError: "",
   auth: { name: "", company: "", email: "", password: "", confirm: "", error: "" },
   hasPackage: false, editMode: false,
+  // PropDoc proposal this checkout was opened from (/portal?proposal=<id>).
+  proposal: null, proposalError: "",
+  // Dashboard: a pending upgrade/downgrade and the contract's end, if any.
+  pendingChange: null, planChangeResult: null, planChangeError: "",
+  contract: { cancelEffectiveOn: null, path: null, status: null, billingAnchor: null },
+  // Account & billing screen and its (deliberately buried) end-contract flow.
+  manage: { open: false, step: 0, reason: "", details: "", confirm: "", error: "", tos: null },
   wizardStep: 0,
   pkg: {
     path: "launch",
@@ -171,6 +178,9 @@ const state = {
     },
     webicast: { webinarMinutes: 60, webinarsPerMonth: 1, releaseCadence: "weekly" },
     paymentPlan: "monthly", promoCodeInput: "", promoApplied: null, promoError: false,
+    // Partner/employee discounts from a PropDoc proposal; set only by
+    // loading one (or an existing package). Checkout re-reads the proposal.
+    proposalDiscounts: [],
   },
   tosAccepted: false,
   pay: { name: "", zip: "" }, // card fields intentionally NOT modeled here — see Payment step TODO
@@ -299,12 +309,53 @@ async function fetchSubscription() {
   return rows[0] || null;
 }
 
+/* The client's pending upgrade/downgrade, if any (RLS: own rows only). */
+async function fetchPendingChange(subscriptionId) {
+  if (!subscriptionId) return null;
+  const cfg = await loadConfig();
+  const token = await accessToken();
+  if (!token) return null;
+  const res = await fetch(
+    `${cfg.supabaseUrl}/rest/v1/plan_changes?select=id,to_recurring_cents,effective_at&subscription_id=eq.${subscriptionId}&status=eq.pending&limit=1`,
+    { headers: { apikey: cfg.supabaseAnonKey, Authorization: `Bearer ${token}` } },
+  );
+  if (!res.ok) return null;
+  const rows = await res.json();
+  return rows[0] || null;
+}
+
+/* The Terms of Service the client actually accepted (RLS: own rows only). */
+async function fetchSignedTos() {
+  const cfg = await loadConfig();
+  const token = await accessToken();
+  if (!token) return null;
+  const res = await fetch(
+    `${cfg.supabaseUrl}/rest/v1/tos_acceptances?select=document_text,document_rev,accepted_at&order=accepted_at.desc&limit=1`,
+    { headers: { apikey: cfg.supabaseAnonKey, Authorization: `Bearer ${token}` } },
+  );
+  if (!res.ok) return null;
+  const rows = await res.json();
+  return rows[0] || null;
+}
+
+/* Reloads everything the dashboard shows from the server. */
+async function refreshDashboard() {
+  applySubscription(await fetchSubscription());
+  state.pendingChange = state.hasPackage ? await fetchPendingChange(state.subscriptionId) : null;
+}
+
 /* Rehydrates the wizard/dashboard from a stored subscription. `selection`
    is persisted in exactly the shape of state.pkg, so it slots straight
    back in without a translation layer. */
 function applySubscription(sub) {
   if (!sub) { state.hasPackage = false; return; }
   state.hasPackage = true;
+  state.savedSelection = JSON.parse(JSON.stringify(sub.selection));
+  state.contract = {
+    cancelEffectiveOn: sub.cancel_effective_on || null,
+    path: sub.path, status: sub.status, billingAnchor: sub.billing_anchor || null,
+    currentRecurringCents: sub.recurring_cents,
+  };
   state.pkg = { ...state.pkg, ...sub.selection, promoCodeInput: "", promoApplied: null, promoError: false };
   state.clickupDashboardUrl = sub.clickup_dashboard_url || null;
   state.subscriptionId = sub.id;
@@ -421,7 +472,7 @@ function computePricing() {
   const entryMonthly = path === "postcast" ? PRICING.POSTCAST_MONTHLY : path === "webicast" ? webicastMonthly : 0;
   const entryOneTime = path === "audit" ? auditPrice : 0;
 
-  const orbitMonthly = path === "launch" ? (PRICING.ORBIT_TIERS[pkg.orbit.tier].monthly + PRICING.HOST_ADDERS[pkg.orbit.voice]) : 0;
+  const orbitMonthly = (path === "launch" || path === "orbit") ? (PRICING.ORBIT_TIERS[pkg.orbit.tier].monthly + PRICING.HOST_ADDERS[pkg.orbit.voice]) : 0;
 
   const web = pkg.pods.web;
   const webBucket = lengthBucket(pkg.launch.lengthMin);
@@ -449,6 +500,11 @@ function computePricing() {
   const planDiscount = (PRICING.DISCOUNTS.find(d => d.key === pkg.paymentPlan) || {}).rate || 0;
   const planDiscountAmt = discountable * planDiscount;
 
+  // Partner/employee discounts written into the PropDoc proposal this
+  // checkout came from. The server re-reads the proposal; this is preview.
+  const proposalDiscounts = PRICING.DISCOUNTS.filter(d => (pkg.proposalDiscounts || []).includes(d.key));
+  const proposalDiscountAmt = discountable * proposalDiscounts.reduce((s, d) => s + d.rate, 0);
+
   /* promoApplied is whatever /api/promo/validate returned — a real row
      from the promo_codes table, which may be a percentage (basis points)
      or a flat amount (cents). It is NOT a key into PRICING.DISCOUNTS:
@@ -461,12 +517,12 @@ function computePricing() {
 
   // Mirrors the server: additive, but never more than the base, so a
   // large flat code cannot render a negative total.
-  const discAmount = Math.min(planDiscountAmt + promoDiscountAmt, discountable);
+  const discAmount = Math.min(planDiscountAmt + proposalDiscountAmt + promoDiscountAmt, discountable);
 
   const recurringTotal = orbitMonthly + discountable - discAmount + boostAdSpend;
   const chargedToday = path === "launch"
     ? launchTotal
-    : (entryOneTime + entryMonthly + webMonthly + socialMonthly + productionMonthly + boostMgmt - discAmount + boostAdSpend);
+    : (entryOneTime + orbitMonthly + entryMonthly + webMonthly + socialMonthly + productionMonthly + boostMgmt - discAmount + boostAdSpend);
 
   const lineItems = [];
   if (path === "launch") {
@@ -474,6 +530,7 @@ function computePricing() {
     if (pkg.launch.scripting) lineItems.push({ label: "Scripting add-on", amount: fmt(scriptingCost) });
     lineItems.push({ label: `Orbit (${PRICING.ORBIT_TIERS[pkg.orbit.tier].label})`, amount: fmt(orbitMonthly) + "/mo" });
   }
+  if (path === "orbit") lineItems.push({ label: `Orbit (${PRICING.ORBIT_TIERS[pkg.orbit.tier].label})`, amount: fmt(orbitMonthly) + "/mo" });
   if (path === "postcast") lineItems.push({ label: "Postcast", amount: fmt(entryMonthly) + "/mo" });
   if (path === "webicast") lineItems.push({ label: `Webicast (${webicastEpisodes} episodes/mo)`, amount: fmt(entryMonthly) + "/mo" });
   if (path === "audit") lineItems.push({ label: "Podcast Audit (one-time)", amount: fmt(auditPrice) });
@@ -485,6 +542,7 @@ function computePricing() {
   if (discAmount > 0) {
     const labels = [];
     if (planDiscount) labels.push(PRICING.DISCOUNTS.find(d => d.key === pkg.paymentPlan).label);
+    proposalDiscounts.forEach(d => labels.push(d.label));
     if (promo) labels.push(`Code ${promo.code.toUpperCase()}`);
     lineItems.push({ label: `Discount (${labels.join(" + ")})`, amount: "−" + fmt(discAmount) });
   }
@@ -523,6 +581,15 @@ const inputStyle = `width:100%;box-sizing:border-box;padding:13px 14px;border-ra
 const labelStyle = `font:700 10px "Space Mono",monospace;letter-spacing:.12em;color:rgba(255,255,255,.5);display:block;margin-bottom:7px`;
 
 function stepsFor(path) {
+  /* Changing an active package: only what can change mid-contract. The
+     package type and the one-time Launch build stay as bought, and the
+     payment plan is a checkout-time term. */
+  if (state.editMode) {
+    if (path === "launch" || path === "orbit") return ["orbit", "pods", "review"];
+    if (path === "webicast") return ["entry", "pods", "review"];
+    return ["pods", "review"];
+  }
+  if (path === "orbit") return ["orbit", "pods", "discounts", "review", "payment", "success"];
   return path === "launch"
     ? ["path", "launch", "orbit", "pods", "discounts", "review", "payment", "success"]
     : ["path", "entry", "pods", "discounts", "review", "payment", "success"];
@@ -629,7 +696,9 @@ function renderWizard() {
   const nextDisabled = (stepId === "path" && !path)
     || (stepId === "payment" && !state.tosAccepted)
     || (webicastCustom && stepId !== "path");
-  const nextLabel = stepId === "payment" ? "Pay & confirm" : stepId === "review" ? "Continue to checkout" : "Continue →";
+  const nextLabel = stepId === "payment" ? "Pay & confirm"
+    : stepId === "review" ? (state.editMode ? "Request this change" : "Continue to checkout")
+    : "Continue →";
 
   return `
   ${renderTopBar()}
@@ -639,6 +708,8 @@ function renderWizard() {
       <span style="font-size:16px">⚠</span>
       <div style="font:400 14px/1.55 'Instrument Sans',sans-serif;color:rgba(255,255,255,.82)">You're editing an active package. Changes to production, video, or content Pods take up to <strong>30 days</strong> to appear in delivered assets. Billing changes apply on your next cycle.</div>
     </div>` : ""}
+    ${state.proposal && !state.editMode ? renderProposalBanner() : ""}
+    ${state.proposalError && !state.editMode ? `<div style="padding:14px 18px;border-radius:12px;background:rgba(255,46,160,.1);border:1px solid rgba(255,46,160,.35);margin-bottom:22px;font:400 14px 'Instrument Sans',sans-serif">${escapeHtml(state.proposalError)} Email <a href="mailto:management@launchpod.media">management@launchpod.media</a> and we'll sort it out.</div>` : ""}
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">${progressDots}</div>
     <div style="font:700 11px 'Space Mono',monospace;letter-spacing:.16em;color:rgba(255,255,255,.45);margin-bottom:30px">STEP ${state.wizardStep + 1} / ${steps.length} · ${STEP_LABELS[stepId]}</div>
     <div class="lpm-wiz-grid" style="display:grid;grid-template-columns:1fr 360px;gap:40px;align-items:start">
@@ -647,7 +718,7 @@ function renderWizard() {
     </div>
     ${showNav ? `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:40px;max-width:calc(100% - 400px)">
-      <button data-action="goBack" ${state.wizardStep === 0 ? "disabled" : ""} style="cursor:pointer;font:600 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.7);padding:13px 26px;border-radius:100px;border:1px solid rgba(255,255,255,.2);background:transparent${state.wizardStep === 0 ? ";opacity:.35;pointer-events:none" : ""}">← Back</button>
+      <button data-action="${state.editMode && state.wizardStep === 0 ? "goToDashboard" : "goBack"}" ${state.wizardStep === 0 && !state.editMode ? "disabled" : ""} style="cursor:pointer;font:600 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.7);padding:13px 26px;border-radius:100px;border:1px solid rgba(255,255,255,.2);background:transparent${state.wizardStep === 0 && !state.editMode ? ";opacity:.35;pointer-events:none" : ""}">${state.editMode && state.wizardStep === 0 ? "← Cancel" : "← Back"}</button>
       <button data-action="goNext" ${nextDisabled ? "disabled" : ""} style="cursor:pointer;font:600 14px 'Instrument Sans',sans-serif;color:#08060f;padding:13px 30px;border-radius:100px;border:none;background:#fff${nextDisabled ? ";opacity:.4;pointer-events:none" : ""}">${nextLabel}</button>
     </div>` : ""}
   </div>`;
@@ -782,7 +853,7 @@ function renderStepOrbit() {
   const descs = { basic: "Straightforward shows — one or two voices, fixed cadence, simple approvals.", standard: "Most common tier. Multiple stakeholders, longer episodes, more coordination.", pro: "Enterprise shows — compliance review, multiple departments, high-volume schedules." };
   return `
     <h2 style="font:600 34px/1.1 'Space Grotesk',sans-serif;letter-spacing:-.02em;margin:0 0 10px">Choose your Orbit tier.</h2>
-    <p style="font:400 16px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.6);margin:0 0 26px;max-width:520px">Orbit is required once Launch goes live — ongoing production, distribution and monthly reporting.</p>
+    <p style="font:400 16px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.6);margin:0 0 26px;max-width:520px">${state.pkg.path === "orbit" ? "Ongoing production, distribution and monthly reporting for your show." : "Orbit is required once Launch goes live — ongoing production, distribution and monthly reporting."}</p>
     <div class="lpm-opt-grid" style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:28px">
       ${Object.keys(PRICING.ORBIT_TIERS).map(k => `
         <div data-action="setOrbitTier" data-value="${k}" style="${cardSelect(o.tier === k)}">
@@ -791,7 +862,7 @@ function renderStepOrbit() {
           <div style="font:400 13px/1.5 'Instrument Sans',sans-serif;color:rgba(255,255,255,.55);margin-top:10px">${descs[k]}</div>
         </div>`).join("")}
     </div>
-    <div style="font:400 13px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.45);margin-bottom:26px">Orbit doesn't start billing until your Launch is complete and the show goes live.</div>
+    <div style="font:400 13px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.45);margin-bottom:26px">${state.editMode ? "Changes take effect at the start of your next production cycle, at least 30 days out." : state.pkg.path === "orbit" ? "Billed monthly, starting today." : "Orbit doesn't start billing until your Launch is complete and the show goes live."}</div>
     <div style="font:700 11px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.5);margin-bottom:10px">HOST / VOICE SETUP</div>
     <div class="lpm-opt-grid" style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px">
       ${PRICING.HOST_OPTIONS.map(opt => `
@@ -895,15 +966,17 @@ function renderStepDiscounts() {
           ${o.rate ? `<div style="font:600 15px 'Space Grotesk',sans-serif;color:#12C8D8;white-space:nowrap">−${Math.round(o.rate * 100)}%</div>` : ""}
         </div>`; }).join("")}
     </div>
+    ${(pkg.proposalDiscounts || []).length ? `<div style="font:500 13px/1.5 'Instrument Sans',sans-serif;color:#12C8D8;max-width:460px">✓ Your proposal's ${PRICING.DISCOUNTS.filter(d => pkg.proposalDiscounts.includes(d.key)).map(d => d.label.toLowerCase()).join(" + ")} discount is applied to your Pods. Promo codes can't be added on top of it.</div>` : `
     <div style="font:700 11px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.5);margin-bottom:10px">HAVE A PROMO CODE?</div>
     <div style="display:flex;gap:10px;max-width:400px">
       <input type="text" id="promoCodeInput" placeholder="Enter code" value="${pkg.promoCodeInput}" style="flex:1;box-sizing:border-box;padding:13px 14px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.16);color:#fff;font:400 14px 'Instrument Sans',sans-serif"/>
       <button data-action="applyPromoCode" style="cursor:pointer;font:600 13px 'Instrument Sans',sans-serif;color:#fff;padding:0 20px;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:transparent">Apply</button>
     </div>
-    ${pkg.promoApplied ? `<div style="font:500 13px 'Instrument Sans',sans-serif;margin-top:10px;color:#12C8D8">✓ "${pkg.promoApplied.code.toUpperCase()}" applied — ${pkg.promoApplied.discountType === "percent" ? (pkg.promoApplied.amount / 100) + "% off" : fmt(pkg.promoApplied.amount / 100) + " off"}</div>` : pkg.promoError ? `<div style="font:500 13px 'Instrument Sans',sans-serif;margin-top:10px;color:#FF2EA0">Code not recognized.</div>` : ""}`;
+    ${pkg.promoApplied ? `<div style="font:500 13px 'Instrument Sans',sans-serif;margin-top:10px;color:#12C8D8">✓ "${pkg.promoApplied.code.toUpperCase()}" applied — ${pkg.promoApplied.discountType === "percent" ? (pkg.promoApplied.amount / 100) + "% off" : fmt(pkg.promoApplied.amount / 100) + " off"}</div>` : pkg.promoError ? `<div style="font:500 13px 'Instrument Sans',sans-serif;margin-top:10px;color:#FF2EA0">Code not recognized.</div>` : ""}`}`;
 }
 
 function renderStepReview(p) {
+  if (state.editMode) return renderChangeReview(p);
   return `
     <h2 style="font:600 34px/1.1 'Space Grotesk',sans-serif;letter-spacing:-.02em;margin:0 0 10px">Review your package.</h2>
     <p style="font:400 16px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.6);margin:0 0 26px;max-width:560px">Here's the split between what's charged today and what starts recurring.</p>
@@ -912,7 +985,7 @@ function renderStepReview(p) {
       <div style="font:600 40px 'Space Grotesk',sans-serif;letter-spacing:-.02em">${fmt(p.chargedToday)}</div>
     </div>
     <div style="padding:26px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.09);margin-bottom:18px">
-      <div style="font:700 11px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.5);margin-bottom:10px">RECURRING MONTHLY (STARTS LATER)</div>
+      <div style="font:700 11px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.5);margin-bottom:10px">RECURRING MONTHLY${state.pkg.path === "launch" ? " (STARTS LATER)" : ""}</div>
       <div style="font:600 34px 'Space Grotesk',sans-serif;letter-spacing:-.02em;margin-bottom:16px">${fmt(p.recurringTotal)}<span style="font:400 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.5)">/mo</span></div>
       ${p.lineItems.map(l => `<div style="display:flex;align-items:baseline;justify-content:space-between;padding:10px 0;border-top:1px solid rgba(255,255,255,.08)"><span style="font:400 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.75)">${l.label}</span><span style="font:600 15px 'Space Grotesk',sans-serif">${l.amount}</span></div>`).join("")}
     </div>
@@ -930,7 +1003,7 @@ const TOS_CLAUSES = [
   { text: `LAUNCHPOD Representative.  LAUNCHPOD agrees to designate and make available to CLIENT on a reasonably prompt basis at least one (1) employee or representative as a central point of contact who will represent LAUNCHPOD with respect to the Services (the “LAUNCHPOD Representative”). LAUNCHPOD initially designates John Dinkel, who can be contacted at the following: phone: 801-471-5759; email: dinkel@launchpod.media. LAUNCHPOD may change the LAUNCHPOD Representative upon written notice to CLIENT. The LAUNCHPOD Representative will have power and authority to authorize any changes to the services and otherwise manage and coordinate the provision of the Services, including all material deliverables and decisions and LAUNCHPOD agrees that CLIENT may rely on any written decision of LAUNCHPOD Representative with respect to the Services as a decision of LAUNCHPOD.`, bold: false, applies: "all" },
   { text: `Services.  CLIENT understands and acknowledges that LAUNCHPOD’s performance is dependent on CLIENT’s timely and effective performance of any CLIENT responsibilities set forth in this Agreement and applicable SOW. LAUNCHPOD understands and acknowledges that CLIENT is expecting timely and effective performance of LAUNCHPOD’s responsibilities set forth in this Agreements and applicable SOW. In connection with LAUNCHPOD providing the Services, CLIENT shall provide the services, information, feedback and/or other required information, as set forth in or required by the applicable SOW including, but not limited to, the following: (i) answering questions in a timely manner that have been submitted by LAUNCHPOD to help facilitate provision of the Services; (ii) at its own expense, providing LAUNCHPOD with all documents and other materials and all data and other information relating to the Services that is owned by CLIENT or legally in CLIENT’s position, custody or control (collectively, the “Client Materials”). LAUNCHPOD acknowledges that CLIENT may not have access to some information or documents. LAUNCHPOD shall provide the Services in accordance with the terms of this Agreement and exercise reasonable efforts to confirm or ensure the accuracy of the Client Material, if applicable, CLIENT shall pay the license fees and other costs for third party vendors as mutually agreed upon in writing by CLIENT and LAUNCHPOD obtain the licenses and credentials needed to access such third party vendors in connection with incorporating technologies, intellectual property rights or functionalities into the Services. Each Party shall provide reasonably adequate resources and meeting delivery dates, as mutually agreed upon by the Parties in a mutually agreeable project plan.`, bold: false, applies: "all" },
   { text: `Subcontractors.  With respect to the provision of any of the Services, LAUNCHPOD may, upon the prior written approval of CLIENT (which may be withheld in CLIENT’s sole discretion), outsource or subcontract all of any portion of the provision of such Service. If LAUNCHPOD outsources or subcontracts the provision of any of the Services, it shall ensure that the third party to which it outsources or subcontracts agrees to comply and abide by provisions substantially similar to the provisions of this Agreement. Notwithstanding the foregoing, LAUNCHPOD shall remain liable hereunder for the provision of the Services whether outsourced or subcontracted to third parties.`, bold: false, applies: "all" },
-  { text: `Launch to Orbit Transition.  CLIENT’s engagement with LAUNCHPOD begins with the Launch package described in the applicable SOW (the “Launch Package”). Upon completion of the Launch Package, CLIENT will automatically transition to, and be enrolled in, LAUNCHPOD’s recurring Orbit subscription (the “Orbit Subscription”), and the Services will continue on a month-to-month basis under the Orbit Subscription, unless CLIENT requests a change to or cancellation of the Orbit Subscription in writing through the client portal before the transition date. LAUNCHPOD will notify CLIENT of the anticipated transition date at least seven (7) days in advance.`, bold: true, applies: "launch" },
+  { text: `Launch to Orbit Transition.  CLIENT’s engagement with LAUNCHPOD begins with the Launch package described in the applicable SOW (the “Launch Package”). Upon completion of the Launch Package, CLIENT will automatically transition to, and be enrolled in, LAUNCHPOD’s recurring Orbit subscription (the “Orbit Subscription”), and the Services will continue on a month-to-month basis under the Orbit Subscription, unless CLIENT requests a change to or cancellation of the Orbit Subscription in writing through the client portal before the transition date. LAUNCHPOD will notify CLIENT of the anticipated transition date at least seven (7) days in advance.`, bold: true, applies: "launch", launchOnly: true },
   { text: `Client-Managed Upgrades and Downgrades.  CLIENT may request to upgrade or downgrade its Orbit Subscription package at any time through the client portal. Any such upgrade or downgrade will take effect as of the start of the next production cycle following CLIENT’s request, and CLIENT will be billed at the rate applicable to the new package beginning with that production cycle.`, bold: true, applies: "launch", flag: "upgrades-slot" },
   { text: `Term.  The initial term of this Agreement shall commence on the Effective Date and shall continue until completion of the Services or for six (6) months, whichever occurs later (the “Initial Term”) and will thereafter continue month-to-month until terminated by either Party consistent with the termination provision set forth in Section 9 (the Initial Term together with any subsequent renewal term as described above, the “Term”).`, bold: false, applies: "all" },
   { text: `Compensation.`, bold: false, applies: "all" },
@@ -967,7 +1040,7 @@ const TOS_CLAUSES = [
   { text: `Limitations on Liability.  EXCLUDING LAUNCHPOD’S INDEMNIFICATION OBLIGATIONS HEREUNDER, LAUNCHPOD SHALL NOT BE LIABLE FOR ANY DAMAGES TO CLIENT, OR TO ANY AFFILIATED PARTY OF CLIENT FOR BREACH OF THIS AGREEMENT, OR TO ANY AFFILIATED PARTY OF CLIENT, IN EXCESS OF THE AMOUNT ACTUALLY PAID BY CLIENT TO LAUNCHPOD UNDER THIS AGREEMENT DURING THE THREE (3) MONTHS IMMEDIATELY PRECEDING THE EVENT GIVING RISE TO THE CLAIM.`, bold: false, applies: "all" },
   { text: `Termination.`, bold: false, applies: "all" },
   { text: `Termination for Convenience. `, bold: true, applies: "all", flag: "convenience-header" },
-  { text: `Launch Package.  CLIENT may not terminate this Agreement for convenience during the Launch Package. If CLIENT terminates this Agreement for convenience before completion of the Launch Package, CLIENT shall pay LAUNCHPOD one hundred percent (100%) of the sum total of the Launch Package fees remaining unpaid as of the date of CLIENT’s notice of termination, which shall be paid no later than thirty (30) calendar days after CLIENT provides LAUNCHPOD written notice of its desire to terminate this Agreement.`, bold: false, applies: "launch" },
+  { text: `Launch Package.  CLIENT may not terminate this Agreement for convenience during the Launch Package. If CLIENT terminates this Agreement for convenience before completion of the Launch Package, CLIENT shall pay LAUNCHPOD one hundred percent (100%) of the sum total of the Launch Package fees remaining unpaid as of the date of CLIENT’s notice of termination, which shall be paid no later than thirty (30) calendar days after CLIENT provides LAUNCHPOD written notice of its desire to terminate this Agreement.`, bold: false, applies: "launch", launchOnly: true },
   { text: `Orbit Subscription.  Once CLIENT’s Orbit Subscription has commenced, CLIENT may cancel the Orbit Subscription at any time by providing LAUNCHPOD at least thirty (30) calendar days’ prior written notice through the client portal or otherwise. This notice period reflects LAUNCHPOD’s advance production scheduling for CLIENT’s Services and is not a cancellation fee or penalty. Cancellation will be effective at the end of the notice period, and CLIENT will remain responsible for the Fee for each production cycle that begins before the effective date of cancellation.`, bold: false, applies: "launch" },
   { text: `Termination Upon Breach.  At any time, either Party (the “Non-breaching Party”) may terminate this Agreement upon written notice to the other Party in the event the other Party (the “Breaching Party”) breaches a material term or condition of this Agreement and fails to cure such breach within thirty (30) calendar days after receipt of written notice from the Non-breaching Party of the nature of the breach. Notwithstanding the foregoing, where LAUNCHPOD is the Non-breaching Party, the cure period afforded to CLIENT as Breaching Party shall be fifteen (15) calendar days rather than thirty (30) calendar days. However, such cure period shall automatically be extended if the cure for the existing default will take more than thirty (30) calendar days to complete so long as the Breaching Party has initiated action to accomplish such cure, and provided that such cure period shall not extend for a period longer than the commercially reasonable time necessary to accomplish such cure. If LAUNCHPOD is the Breaching Party and CLIENT terminates this Agreement pursuant to this Section 9.2, then any and all fees owed by CLIENT to LAUNCHPOD shall cease to accrue on and after the date of the breach of a material term giving rise to termination so long as CLIENT, upon discovery of such breach, immediately notifies LAUNCHPOD of such breach. CLIENT shall not be entitled to any deliverables and/or services provided by LAUNCHPOD after the date of such breach when fees owed by CLIENT to LAUNCHPOD stop accruing. If CLIENT is the Breaching Party and fails to cure such breach, CLIENT shall pay LAUNCHPOD: (x) if such breach occurs during the Launch Package, one hundred percent (100%) of the sum total of the Launch Package fees remaining unpaid; or (y) if such breach occurs during the Orbit Subscription, an amount equal to the Fee for the production cycle in which the breach occurred plus the Fee for the following production cycle, in either case paid no later than thirty (30) calendar days after the end of the thirty (30) calendar day cure period. LAUNCHPOD may also suspend the Services immediately upon notice of breach and pending cure.`, bold: false, applies: "all", flag: "breach-note" },
   { text: `Procedure upon Termination.  Upon termination of the Agreement for whatever reason: (i) LAUNCHPOD will cease providing the Services and any other deliverables agreed as part of the Services; (ii) LAUNCHPOD will return to CLIENT, at CLIENT’s expense, all Client Material and any Confidential Information of CLIENT; and (iii) except as provided in the last sentence of Section 9.2, CLIENT will be liable to pay all undisputed (so long such dispute is made in good faith) fees for Services rendered and expenses incurred under the Agreement or any SOW; and (iv) LAUNCHPOD will deliver to CLIENT all Content and other deliverables contracted for under the applicable SOW within thirty (30) days after the effective date of termination or expiration (the “Delivery Period”). CLIENT is solely responsible for downloading and independently storing all assets delivered under this Section 9.3(iv). LAUNCHPOD may retain copies of such assets for up to thirty (30) days following the end of the Delivery Period (the “Retention Period”), after which LAUNCHPOD may delete its copies of such assets without further notice to CLIENT.`, bold: false, applies: "all" },
@@ -1046,11 +1119,16 @@ function adaptedTag() {
 }
 
 function renderTosDocument(path) {
-  const isLaunch = path === "launch";
+  /* An Orbit-only client (no Launch package) signs the same Orbit
+     Subscription terms as a Launch client, minus the two clauses that
+     only make sense while a Launch Package exists. */
+  const isOrbitDirect = path === "orbit";
+  const isLaunch = path === "launch" || isOrbitDirect;
   const isAudit = path === "audit";
   const isStandalone = !isLaunch && !isAudit; // postcast / webicast
   let html = "";
   for (const c of TOS_CLAUSES) {
+    if (c.launchOnly && isOrbitDirect) continue;
     if (c.applies === "launch" && !isLaunch) {
       if (c.flag === "upgrades-slot" && isStandalone) {
         html += renderTosParagraph(STANDALONE_UPGRADES_CLAUSE) + adaptedTag();
@@ -1075,7 +1153,7 @@ function renderTosDocument(path) {
 
 function renderStepTos() {
   const path = state.pkg.path;
-  const pendingNote = path !== "launch"
+  const pendingNote = (path !== "launch" && path !== "orbit")
     ? `<div style="font:600 12px 'Instrument Sans',sans-serif;color:#FF2EA0;margin-bottom:14px">A few sections below are adapted for this package type and still need a quick confirm from counsel — flagged inline.</div>`
     : "";
   return `
@@ -1101,7 +1179,7 @@ function renderStepPayment() {
   const a = state.account;
   const box = `max-width:520px;padding:26px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.1);margin-bottom:18px`;
   const heading = (t, right) => `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px"><span style="font:700 12px 'Space Mono',monospace;letter-spacing:.1em;color:rgba(255,255,255,.55)">${t}</span>${right || ""}</div>`;
-  const pendingNote = path !== "launch"
+  const pendingNote = (path !== "launch" && path !== "orbit")
     ? `<div style="font:600 12px 'Instrument Sans',sans-serif;color:#FF2EA0;margin-bottom:12px">A few sections below are adapted for this package type and still need a quick confirm from counsel — flagged inline.</div>`
     : "";
   const accountBox = backend.session ? "" : `
@@ -1150,23 +1228,127 @@ function renderStepSuccess(p) {
     </div>`;
 }
 
+
+// ---------------------------------------------------------------------
+// PROPOSALS, PLAN CHANGES, ACCOUNT & CONTRACT
+// ---------------------------------------------------------------------
+function renderProposalBanner() {
+  const pr = state.proposal;
+  return `
+    <div style="padding:18px 22px;border-radius:14px;background:linear-gradient(155deg,rgba(255,46,160,.08),rgba(18,200,216,.08));border:1px solid rgba(18,200,216,.35);margin-bottom:26px;max-width:860px">
+      <div style="font:700 10px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.55);margin-bottom:6px">YOUR PROPOSAL</div>
+      <div style="font:600 18px 'Space Grotesk',sans-serif">Prepared for ${escapeHtml(pr.clientName || "you")}${pr.company ? ` · ${escapeHtml(pr.company)}` : ""}</div>
+      <div style="font:400 14px/1.55 'Instrument Sans',sans-serif;color:rgba(255,255,255,.65);margin-top:6px">We've set everything up exactly as proposed. Adjust anything you like before you check out — your price updates as you go.</div>
+      ${pr.proposalDiscounts && pr.proposalDiscounts.length ? `<div style="font:400 13px/1.5 'Instrument Sans',sans-serif;color:#12C8D8;margin-top:8px">Your ${PRICING.DISCOUNTS.filter(d => pr.proposalDiscounts.includes(d.key)).map(d => `${d.label.toLowerCase()} discount (${Math.round(d.rate * 100)}% off Pods)`).join(" and ")} is applied.</div>` : ""}
+    </div>`;
+}
+
+function renderChangeReview(p) {
+  const current = state.contract.currentRecurringCents != null ? state.contract.currentRecurringCents / 100 : null;
+  return `
+    <h2 style="font:600 34px/1.1 'Space Grotesk',sans-serif;letter-spacing:-.02em;margin:0 0 10px">Review your change.</h2>
+    <p style="font:400 16px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.6);margin:0 0 26px;max-width:560px">Nothing is charged now. Your new plan starts at the beginning of your next production cycle that's at least 30 days out, and you'll be billed the new rate from then on.</p>
+    <div style="padding:26px;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.09);margin-bottom:18px">
+      ${current != null ? `<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px"><span style="font:400 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.6)">Current plan</span><span style="font:600 18px 'Space Grotesk',sans-serif;color:rgba(255,255,255,.6)">${fmt(current)}/mo</span></div>` : ""}
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:16px"><span style="font:500 14px 'Instrument Sans',sans-serif">New plan</span><span style="font:700 28px 'Space Grotesk',sans-serif">${fmt(p.recurringTotal)}/mo</span></div>
+      ${p.lineItems.filter(l => !/one-time/i.test(l.label) && !/Scripting/.test(l.label)).map(l => `<div style="display:flex;align-items:baseline;justify-content:space-between;padding:10px 0;border-top:1px solid rgba(255,255,255,.08)"><span style="font:400 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.75)">${l.label}</span><span style="font:600 15px 'Space Grotesk',sans-serif">${l.amount}</span></div>`).join("")}
+    </div>
+    ${state.planChangeError ? `<div style="max-width:520px;padding:12px 14px;border-radius:10px;background:rgba(255,46,160,.12);border:1px solid rgba(255,46,160,.45);font:500 13px 'Instrument Sans',sans-serif;color:#FF2EA0">${escapeHtml(state.planChangeError)}</div>` : ""}`;
+}
+
+const CANCEL_REASON_OPTIONS = [
+  { value: "budget", label: "Budget" },
+  { value: "results", label: "Not seeing the results we wanted" },
+  { value: "time", label: "Our team doesn't have time for it" },
+  { value: "switching", label: "Moving to another provider or in-house" },
+  { value: "show_ending", label: "The show is ending" },
+  { value: "other", label: "Something else" },
+];
+
+/* Account & billing. Reached from a small link at the foot of the
+   dashboard; ending the contract sits at the bottom of this screen,
+   behind a disclosure, and takes three deliberate steps. */
+function renderAccount() {
+  const m = state.manage, c = state.contract;
+  const card = `padding:28px;border-radius:20px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.09)`;
+  const cap = (t) => `<div style="font:700 11px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.5);margin-bottom:14px">${t}</div>`;
+  const btn = (action, label, primary) => `<button data-action="${action}" style="cursor:pointer;font:600 14px 'Instrument Sans',sans-serif;padding:12px 22px;border-radius:100px;${primary ? "border:none;background:#fff;color:#08060f" : "border:1px solid rgba(255,255,255,.25);background:transparent;color:#fff"}">${label}</button>`;
+  const canEnd = c.path && c.path !== "audit";
+
+  let endFlow = "";
+  if (c.cancelEffectiveOn) {
+    endFlow = `<p style="font:400 14px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.7);margin:0 0 16px">Your contract is set to end on <strong>${fmtDate(c.cancelEffectiveOn)}</strong>. Changed your mind? You can keep your plan any time before then.</p>${btn("withdrawCancel", "Keep my plan", true)}`;
+  } else if (!m.open) {
+    endFlow = `<a href="#" data-action="manageOpen" style="font:500 13px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.45);text-decoration:underline">Manage contract</a>`;
+  } else if (m.step === 0) {
+    endFlow = `
+      <div style="font:600 16px 'Space Grotesk',sans-serif;margin-bottom:8px">Before you go</div>
+      <p style="font:400 14px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.65);margin:0 0 16px">Most clients who are thinking about ending start by trimming their plan — dropping a Pod or moving to a lighter Orbit tier — or by talking it through with their account manager, who can pause or reshape production.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px">
+        ${btn("startEdit", "Change my plan instead", true)}
+        <a href="mailto:management@launchpod.media?subject=${encodeURIComponent("Talk through my LaunchPod plan")}" style="display:inline-block;font:600 14px 'Instrument Sans',sans-serif;padding:12px 22px;border-radius:100px;border:1px solid rgba(255,255,255,.25);color:#fff">Talk to my account manager</a>
+      </div>
+      <a href="#" data-action="manageNext" style="font:500 13px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.45);text-decoration:underline">I still want to end my contract</a>`;
+  } else {
+    const notice = new Date(Date.now() + 30 * 86400000);
+    endFlow = `
+      <div style="font:600 16px 'Space Grotesk',sans-serif;margin-bottom:8px">End your contract</div>
+      <p style="font:400 14px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.65);margin:0 0 16px">Under your agreement, ending takes 30 days' notice — that's how far ahead we schedule production. Your contract would end on <strong>${notice.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}</strong>, and any production cycle that starts before then is still billed.</p>
+      <label style="${labelStyle}">WHY ARE YOU ENDING?</label>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">
+        ${CANCEL_REASON_OPTIONS.map(o => `<div data-action="setCancelReason" data-value="${o.value}" style="${chip(m.reason === o.value)};border-radius:10px">${o.label}</div>`).join("")}
+      </div>
+      <label style="${labelStyle}">ANYTHING WE SHOULD KNOW? (OPTIONAL)</label>
+      <textarea id="cancelDetails" rows="3" style="${inputStyle};resize:vertical;margin-bottom:14px">${escapeHtml(m.details)}</textarea>
+      <label style="${labelStyle}">TYPE END TO CONFIRM</label>
+      <input type="text" id="cancelConfirm" value="${escapeHtml(m.confirm)}" autocomplete="off" style="${inputStyle};margin-bottom:16px;max-width:200px"/>
+      ${m.error ? `<div style="padding:12px 14px;border-radius:10px;background:rgba(255,46,160,.12);border:1px solid rgba(255,46,160,.45);font:500 13px 'Instrument Sans',sans-serif;color:#FF2EA0;margin-bottom:14px">${escapeHtml(m.error)}</div>` : ""}
+      <div style="display:flex;gap:10px">${btn("manageClose", "Keep my plan", true)}${btn("confirmCancel", "End my contract", false)}</div>`;
+  }
+
+  return `
+  ${renderTopBar()}
+  <div class="lpm-pad-h" style="padding:34px 40px 100px;max-width:820px">
+    <a href="#" data-action="goToDashboard" style="font:500 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.6)">← Back to dashboard</a>
+    <h1 style="font:600 32px 'Space Grotesk',sans-serif;letter-spacing:-.02em;margin:14px 0 26px">Account & billing</h1>
+    <div style="display:flex;flex-direction:column;gap:20px">
+      <div style="${card}">
+        ${cap("PAYMENT METHOD")}
+        <div style="font:400 14px/1.6 'Instrument Sans',sans-serif;color:rgba(255,255,255,.7)">${state.billing.last4 ? `${escapeHtml(state.billing.brand || "Card")} ending ${escapeHtml(state.billing.last4)}` : "No card on file."}${state.billing.nextChargeOn && !c.cancelEffectiveOn ? ` · next charge ${fmtDate(state.billing.nextChargeOn)}` : ""}</div>
+        <div style="font:400 13px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.5);margin-top:8px">To update your card, email <a href="mailto:management@launchpod.media">management@launchpod.media</a>.</div>
+      </div>
+      <div style="${card}">
+        ${cap("YOUR AGREEMENT")}
+        ${m.tos ? `<div style="font:400 13px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.55);margin-bottom:12px">Accepted ${new Date(m.tos.accepted_at).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })} · Rev. ${escapeHtml(m.tos.document_rev)}</div>
+          <div style="max-height:280px;overflow-y:auto;white-space:pre-wrap;padding:18px;border-radius:12px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.1);font:400 13px/1.65 'Instrument Sans',sans-serif;color:rgba(255,255,255,.62)">${escapeHtml(m.tos.document_text)}</div>`
+          : `<div style="font:400 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.55)">The Terms of Service you signed at checkout will appear here.</div>`}
+      </div>
+      ${canEnd ? `<div style="padding:22px 28px;border-radius:16px;border:1px solid rgba(255,255,255,.06)">${endFlow}</div>` : ""}
+    </div>
+  </div>`;
+}
+
 // ---------------------------------------------------------------------
 // SCREEN: DASHBOARD
 // ---------------------------------------------------------------------
 function renderDashboard() {
   const p = computePricing();
-  const pathLabels = { launch: "Launch System", postcast: "Postcast", webicast: "Webicast", audit: "Podcast Audit" };
+  const pathLabels = { launch: "Launch System", orbit: "Orbit", postcast: "Postcast", webicast: "Webicast", audit: "Podcast Audit" };
+  const pc = state.pendingChange, c = state.contract;
+  const notice = (html, tone) => `<div style="padding:16px 20px;border-radius:14px;margin-bottom:20px;font:400 14px/1.55 'Instrument Sans',sans-serif;color:rgba(255,255,255,.85);background:${tone === "warn" ? "rgba(255,46,160,.1);border:1px solid rgba(255,46,160,.35)" : "rgba(18,200,216,.08);border:1px solid rgba(18,200,216,.35)"}">${html}</div>`;
   return `
   ${renderTopBar()}
   <div class="lpm-pad-h" style="padding:34px 40px 100px">
     <h1 style="font:600 32px 'Space Grotesk',sans-serif;letter-spacing:-.02em;margin:0 0 6px">Welcome back.</h1>
     <p style="font:400 15px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.55);margin:0 0 30px">Here's where your show stands.</p>
+    ${c.cancelEffectiveOn ? notice(`Your contract ends on <strong>${fmtDate(c.cancelEffectiveOn)}</strong>. <a href="#" data-action="withdrawCancel" style="color:#fff;text-decoration:underline">Keep my plan</a>`, "warn") : ""}
+    ${pc ? notice(`Plan change scheduled: your plan moves to <strong>${fmt(pc.to_recurring_cents / 100)}/mo</strong> on <strong>${fmtDate(pc.effective_at)}</strong>.`) : ""}
     <div class="lpm-dash-grid" style="display:grid;grid-template-columns:1.4fr 1fr;gap:20px;align-items:start">
       <div style="display:flex;flex-direction:column;gap:20px">
         <div style="padding:28px;border-radius:20px;background:linear-gradient(155deg,rgba(255,46,160,.1),rgba(110,43,242,.08));border:1px solid rgba(110,43,242,.35)">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
             <div style="font:700 11px 'Space Mono',monospace;letter-spacing:.14em;color:rgba(255,255,255,.55)">YOUR PACKAGE</div>
-            <button data-action="startEdit" style="cursor:pointer;font:600 13px 'Instrument Sans',sans-serif;color:#fff;padding:9px 18px;border-radius:100px;border:1px solid rgba(255,255,255,.25);background:transparent">Edit package</button>
+            ${state.pkg.path !== "audit" && !c.cancelEffectiveOn ? `<button data-action="startEdit" style="cursor:pointer;font:600 13px 'Instrument Sans',sans-serif;color:#fff;padding:9px 18px;border-radius:100px;border:1px solid rgba(255,255,255,.25);background:transparent">Change plan or add Pods</button>` : ""}
           </div>
           <div style="font:600 26px 'Space Grotesk',sans-serif;margin-bottom:14px">${pathLabels[state.pkg.path]}</div>
           ${p.lineItems.map(l => `<div style="display:flex;align-items:baseline;justify-content:space-between;padding:9px 0;border-top:1px solid rgba(255,255,255,.1)"><span style="font:400 14px 'Instrument Sans',sans-serif;color:rgba(255,255,255,.75)">${l.label}</span><span style="font:600 15px 'Space Grotesk',sans-serif">${l.amount}</span></div>`).join("")}
@@ -1227,6 +1409,7 @@ function renderDashboard() {
         </div>
       </div>
     </div>
+    <div style="margin-top:48px;font:400 13px 'Instrument Sans',sans-serif"><a href="#" data-action="goAccount" style="color:rgba(255,255,255,.45)">Account & billing settings</a></div>
   </div>`;
 }
 
@@ -1237,6 +1420,7 @@ function renderScreen() {
   if (state.screen === "login" || state.screen === "signup") return renderAuth();
   if (state.screen === "wizard") return renderWizard();
   if (state.screen === "dashboard") return renderDashboard();
+  if (state.screen === "account") return renderAccount();
   return "";
 }
 
@@ -1274,6 +1458,8 @@ function bindEvents() {
   bindInput("acctEmail", "account.email");
   bindInput("acctPassword", "account.password");
   bindInput("payZip", "pay.zip");
+  bindInput("cancelDetails", "manage.details");
+  bindInput("cancelConfirm", "manage.confirm");
 }
 
 function setPath(path, value) {
@@ -1355,7 +1541,7 @@ async function handleAction(action, value) {
         });
         saveSession(session);
         state.loginPassword = "";
-        applySubscription(await fetchSubscription());
+        await refreshDashboard();
         state.screen = state.hasPackage ? "dashboard" : "wizard";
       }, (msg) => { state.loginError = msg; });
       break;
@@ -1398,7 +1584,7 @@ async function handleAction(action, value) {
       backend.card = null;
       state.screen = "login";
       break;
-    case "setPath": pkg.path = value; break;
+    case "setPath": pkg.path = value; pkg.proposalDiscounts = proposalDiscountsFor(value); break;
     case "setLaunchEpisodes": pkg.launch.episodes = Number(value); break;
     case "setLaunchLength": pkg.launch.lengthMin = Number(value); break;
     case "setLaunchLocation": pkg.launch.location = value; break;
@@ -1434,6 +1620,23 @@ async function handleAction(action, value) {
       const steps = stepsFor(pkg.path);
       const stepId = steps[Math.min(state.wizardStep, steps.length - 1)];
 
+      if (state.editMode && stepId === "review") {
+        let ok = false;
+        state.planChangeError = "";
+        await withBusy(async () => {
+          await api("/api/plan-change", {
+            selection: {
+              path: pkg.path, launch: pkg.launch, orbit: pkg.orbit,
+              pods: pkg.pods, webicast: pkg.webicast, paymentPlan: pkg.paymentPlan,
+            },
+          });
+          await refreshDashboard();
+          ok = true;
+        }, (msg) => { state.planChangeError = msg; });
+        if (ok) { state.editMode = false; state.wizardStep = 0; state.screen = "dashboard"; }
+        break;
+      }
+
       if (stepId === "payment") {
         /* The charge must succeed before the wizard advances — an
            unconditional advance here would show a client a success
@@ -1449,6 +1652,7 @@ async function handleAction(action, value) {
               pods: pkg.pods, webicast: pkg.webicast, paymentPlan: pkg.paymentPlan,
             },
             promoCode: pkg.promoApplied ? pkg.promoApplied.code : null,
+            proposalId: state.proposal ? state.proposal.id : null,
             sourceId, verificationToken,
             payment: { name: state.pay.name, zip: state.pay.zip },
             tos: { text: renderedTosText(pkg.path), rev: TOS_REV },
@@ -1475,8 +1679,47 @@ async function handleAction(action, value) {
       state.wizardStep += 1;
       break;
     }
-    case "goToDashboard": state.screen = "dashboard"; state.editMode = false; state.wizardStep = 0; break;
-    case "startEdit": state.screen = "wizard"; state.editMode = true; state.wizardStep = 0; break;
+    case "goToDashboard":
+      // Leaving an unfinished edit puts the package back the way it is.
+      if (state.editMode && state.savedSelection) state.pkg = { ...state.pkg, ...JSON.parse(JSON.stringify(state.savedSelection)) };
+      state.screen = "dashboard"; state.editMode = false; state.wizardStep = 0; state.planChangeError = "";
+      break;
+    case "startEdit":
+      state.screen = "wizard"; state.editMode = true; state.wizardStep = 0; state.planChangeError = "";
+      state.manage = { ...state.manage, open: false, step: 0 };
+      break;
+    case "goAccount":
+      state.screen = "account";
+      state.manage = { open: false, step: 0, reason: "", details: "", confirm: "", error: "", tos: state.manage.tos };
+      if (!state.manage.tos) {
+        render();
+        state.manage.tos = await fetchSignedTos().catch(() => null);
+      }
+      break;
+    case "manageOpen": state.manage.open = true; state.manage.step = 0; break;
+    case "manageNext": state.manage.step = 1; break;
+    case "manageClose": state.manage.open = false; state.manage.step = 0; state.manage.error = ""; break;
+    case "setCancelReason": state.manage.reason = value; break;
+    case "confirmCancel": {
+      const m = state.manage;
+      const d = root.querySelector("#cancelDetails"); if (d) m.details = d.value;
+      const c = root.querySelector("#cancelConfirm"); if (c) m.confirm = c.value;
+      if (!m.reason) { m.error = "Choose a reason."; break; }
+      if (m.confirm.trim().toUpperCase() !== "END") { m.error = "Type END to confirm."; break; }
+      m.error = "";
+      await withBusy(async () => {
+        await api("/api/contract", { action: "cancel", reason: m.reason, details: m.details, confirm: m.confirm });
+        await refreshDashboard();
+        state.manage = { open: false, step: 0, reason: "", details: "", confirm: "", error: "", tos: m.tos };
+      }, (msg) => { m.error = msg; });
+      break;
+    }
+    case "withdrawCancel":
+      await withBusy(async () => {
+        await api("/api/contract", { action: "withdraw" });
+        await refreshDashboard();
+      }, (msg) => { state.manage.error = msg; });
+      break;
   }
   render();
 }
@@ -1512,16 +1755,46 @@ function applyPathFromQuery() {
   }
 }
 
+/* /portal?proposal=<id> opens checkout with a PropDoc proposal's package
+   already built. The server re-checks the proposal at checkout. */
+/* Mirrors api/checkout.js: a proposal's discount only applies to the kind
+   of package it was written for (Launch and Orbit-only count as one). */
+function proposalDiscountsFor(path) {
+  const pr = state.proposal;
+  if (!pr) return [];
+  const kind = p => (p === "launch" ? "orbit" : p);
+  return kind(pr.selection.path) === kind(path) ? (pr.proposalDiscounts || []) : [];
+}
+
+async function loadProposalFromQuery() {
+  const id = new URLSearchParams(location.search).get("proposal");
+  if (!id) return;
+  try {
+    const res = await fetch(`/api/proposal?id=${encodeURIComponent(id)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "We couldn't load that proposal.");
+    state.proposal = data;
+    state.pkg = { ...state.pkg, ...data.selection, promoCodeInput: "", promoApplied: null, promoError: false };
+    // Skip "Choose path": the proposal already chose it.
+    state.wizardStep = data.selection.path === "orbit" ? 0 : 1;
+    if (!state.account.name) state.account.name = data.clientName || "";
+    if (!state.account.company) state.account.company = data.company || "";
+  } catch (e) {
+    state.proposalError = e.message;
+  }
+}
+
 async function boot() {
   loadStoredSession();
   applyPathFromQuery();
   render();
+  if (!state.hasPackage) { await loadProposalFromQuery(); render(); }
 
   if (!backend.session) return;
   try {
     const token = await accessToken();
     if (!token) { render(); return; }
-    applySubscription(await fetchSubscription());
+    await refreshDashboard();
     state.screen = state.hasPackage ? "dashboard" : "wizard";
   } catch {
     // A dead session just means they sign in again.

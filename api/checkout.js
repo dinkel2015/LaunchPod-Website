@@ -22,6 +22,7 @@ import { serviceClient, requireUser } from "./_lib/supabase.js";
 import { squareClient, locationId, money, plain, idempotencyKey } from "./_lib/square.js";
 import { addMonthsClamped, toDateString } from "./_lib/billing.js";
 import { provisionClient } from "./_lib/clickup.js";
+import { fetchProposal, isProposalId, proposalDiscountsOf } from "./_lib/proposal.js";
 import { json, fail, methodGuard, readBody } from "./_lib/http.js";
 
 /* The Launch path charges its one-time build fee today; the recurring
@@ -61,6 +62,57 @@ export default async function handler(req, res) {
 
   const db = serviceClient();
   const square = squareClient();
+
+  /* ---- proposal: re-read from PropDoc, never trusted from the browser.
+     It is the only way onto the Orbit-without-Launch path, and the only
+     source of partner/employee discounts. ---- */
+  const proposalId = body.proposalId ? String(body.proposalId) : null;
+  if (proposalId && !isProposalId(proposalId)) {
+    return json(res, 400, { error: "That proposal link isn't valid." });
+  }
+  let proposal = null;
+  if (proposalId) {
+    try {
+      proposal = await fetchProposal(proposalId);
+    } catch (e) {
+      return fail(res, 502, "Could not verify your proposal", e);
+    }
+    if (!proposal) return json(res, 400, { error: "We couldn't find that proposal." });
+  }
+  if (selection.path === "orbit") {
+    if (!proposal) {
+      return json(res, 400, { error: "Orbit without a Launch package is only available from a LaunchPod proposal." });
+    }
+    if (proposal.selections?.launch?.enabled) {
+      return json(res, 400, { error: "This proposal doesn't include Orbit without a Launch package." });
+    }
+  }
+
+  // A proposal's discount applies to the package it was written for, not
+  // to a different product the client switched to before paying.
+  const proposalType = proposal ? (proposal.selections?.mode === "webicast" || proposal.selections?.mode === "postcast" ? proposal.selections.mode : "orbit") : null;
+  const selectionType = selection.path === "launch" ? "orbit" : selection.path;
+  const proposalDiscounts = proposal && proposalType === selectionType ? proposalDiscountsOf(proposal) : [];
+  selection = validateSelection(body.selection, { proposalDiscounts });
+  if (proposalDiscounts.length && promoCode && String(promoCode).trim()) {
+    return json(res, 400, {
+      error: "Your proposal's discount is already applied, so a promo code can't be added on top.",
+      field: "promoCode",
+    });
+  }
+
+  /* ---- one live package per client: changes go through /api/plan-change ---- */
+  const { data: existing, error: existingErr } = await db
+    .from("subscriptions")
+    .select("id")
+    .eq("client_id", user.id)
+    .in("status", ["active", "past_due"])
+    .limit(1)
+    .maybeSingle();
+  if (existingErr) return fail(res, 500, "Could not check your account", existingErr);
+  if (existing) {
+    return json(res, 409, { error: "You already have an active package. Change it from your dashboard instead." });
+  }
 
   /* ---- promo: looked up and consumed server-side, never trusted ---- */
   let promo = null;
@@ -114,6 +166,7 @@ export default async function handler(req, res) {
         billing_anchor: toDateString(anchor),
         next_charge_on: toDateString(addMonthsClamped(anchor, 1)),
         promo_code_id: promo?.id ?? null,
+        proposal_id: proposalId,
       })
       .select("id")
       .single();

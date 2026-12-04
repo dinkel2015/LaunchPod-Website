@@ -44,6 +44,7 @@ const CLICKUP_API = "https://api.clickup.com/api/v2";
 
 const LISTS_BY_PATH = {
   launch:   ["Onboarding", "Podcast"],
+  orbit:    ["Onboarding", "Podcast"],
   postcast: ["Onboarding", "PostCast"],
   webicast: ["Onboarding", "WebiCast"],
   audit:    ["8-Point Audit"],
@@ -194,4 +195,27 @@ export async function provisionClient(db, subscriptionId) {
     dashboardUrl,
     usedTemplate: Boolean(templateId),
   };
+}
+
+/* Tells the LPM team something needs a human (a client asked to end
+   their contract, changed their plan, ...) by creating a task in the
+   list named by CLICKUP_ALERTS_LIST_ID. Never throws: a notification
+   failure must not undo what the client just did. Returns true if a task
+   was created. */
+export async function notifyTeam({ name, description }) {
+  const listId = process.env.CLICKUP_ALERTS_LIST_ID;
+  if (!listId) {
+    console.warn("notifyTeam: CLICKUP_ALERTS_LIST_ID is not set; alert only logged:", name);
+    return false;
+  }
+  try {
+    await clickup(`/list/${listId}/task`, {
+      method: "POST",
+      body: JSON.stringify({ name, markdown_description: description, priority: 2 }),
+    });
+    return true;
+  } catch (e) {
+    console.error("notifyTeam: could not create the ClickUp alert", name, e?.body ?? e);
+    return false;
+  }
 }

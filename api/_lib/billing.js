@@ -62,3 +62,13 @@ export function planChangeEffectiveAt(anchorDate, requestedAt) {
   }
   return candidate;
 }
+
+export const CANCELLATION_NOTICE_DAYS = 30;
+
+/* When a cancellation requested at `requestedAt` takes effect: the end of
+   the TOS's 30-day notice period. Cycles that begin before this date are
+   still billed; the first cycle on or after it is not. */
+export function cancellationEffectiveOn(requestedAt) {
+  const d = addDays(requestedAt, CANCELLATION_NOTICE_DAYS);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+}
