@@ -511,17 +511,23 @@ function computePricing() {
      that list is payment-plan terms, and matching codes against it made
      the preview disagree with what checkout would charge. */
   const promo = pkg.promoApplied;
+  // A promo can lower Orbit as well as the Pods; a percent code also
+  // lowers the Launch fee. Mirrors api/_lib/pricing.js.
+  const promoBase = orbitMonthly + discountable;
   const promoDiscountAmt = !promo ? 0
-    : promo.discountType === "percent" ? discountable * (promo.amount / 10000)
+    : promo.discountType === "percent" ? promoBase * (promo.amount / 10000)
     : promo.amount / 100;
+  const launchDiscount = (promo && promo.discountType === "percent" && path === "launch")
+    ? launchTotal * (promo.amount / 10000) : 0;
 
   // Mirrors the server: additive, but never more than the base, so a
   // large flat code cannot render a negative total.
-  const discAmount = Math.min(planDiscountAmt + proposalDiscountAmt + promoDiscountAmt, discountable);
+  const baseDiscountAmt = Math.min(planDiscountAmt + proposalDiscountAmt, discountable);
+  const discAmount = Math.min(baseDiscountAmt + promoDiscountAmt, promoBase);
 
   const recurringTotal = orbitMonthly + discountable - discAmount + boostAdSpend;
   const chargedToday = path === "launch"
-    ? launchTotal
+    ? launchTotal - launchDiscount
     : (entryOneTime + orbitMonthly + entryMonthly + webMonthly + socialMonthly + productionMonthly + boostMgmt - discAmount + boostAdSpend);
 
   const lineItems = [];
@@ -544,7 +550,10 @@ function computePricing() {
     if (planDiscount) labels.push(PRICING.DISCOUNTS.find(d => d.key === pkg.paymentPlan).label);
     proposalDiscounts.forEach(d => labels.push(d.label));
     if (promo) labels.push(`Code ${promo.code.toUpperCase()}`);
-    lineItems.push({ label: `Discount (${labels.join(" + ")})`, amount: "−" + fmt(discAmount) });
+    lineItems.push({ label: `Discount (${labels.join(" + ")})`, amount: "−" + fmt(discAmount) + (path === "launch" ? "/mo" : "") });
+  }
+  if (launchDiscount > 0) {
+    lineItems.push({ label: `Launch discount (Code ${promo.code.toUpperCase()})`, amount: "−" + fmt(launchDiscount) });
   }
 
   return { launchTotal, entryMonthly, entryOneTime, orbitMonthly, webMonthly, socialMonthly, productionMonthly,

@@ -376,3 +376,54 @@ test("non-Webicast paths ignore Webicast inputs", () => {
   const sel = validateSelection({ ...WEBICAST_BASE_SEL, path: "postcast", webicast: { webinarMinutes: 999 } });
   assert.equal(serverCompute(sel, null).chargedToday, SERVER_PRICING.POSTCAST_MONTHLY);
 });
+
+test("a promo can lower the Orbit retainer (Orbit-only package, flat $500 code)", () => {
+  const raw = {
+    path: "orbit",
+    launch: { episodes: 10, lengthMin: 45, scripting: false, location: "lpm" },
+    orbit: { tier: "basic", voice: "1" },
+    pods: {
+      web: { enabled: false, freq: "4", transcripts: false, embeddedPlayers: false, embeddedVideo: false, blogLength: "none" },
+      social: { enabled: false, clips: 4 },
+      production: { enabled: false, freq: 4 },
+      boost: { enabled: false, adsPerMo: 1, adSpend: 0 },
+    },
+    paymentPlan: "monthly",
+  };
+  const promoDb = { discount_type: "flat", amount: 50000 };            // $500 in cents
+  const promoUi = { code: "nutv", discountType: "flat", amount: 50000 };
+
+  const mine = serverCompute(validateSelection(raw), promoDb);
+  const theirs = clientCompute(raw, "monthly", promoUi);
+
+  assert.equal(mine.orbitMonthly, 3000);
+  assert.equal(mine.recurringTotal, 2500);
+  assert.equal(mine.chargedToday, 2500);
+  assert.equal(theirs.recurringTotal, mine.recurringTotal);
+  assert.equal(theirs.chargedToday, mine.chargedToday);
+});
+
+test("a percent promo lowers the Launch fee and the Orbit that follows", () => {
+  const raw = {
+    path: "launch",
+    launch: { episodes: 10, lengthMin: 45, scripting: false, location: "lpm" },
+    orbit: { tier: "standard", voice: "1" },
+    pods: {
+      web: { enabled: false, freq: "4", transcripts: false, embeddedPlayers: false, embeddedVideo: false, blogLength: "none" },
+      social: { enabled: false, clips: 4 },
+      production: { enabled: false, freq: 4 },
+      boost: { enabled: false, adsPerMo: 1, adSpend: 0 },
+    },
+    paymentPlan: "monthly",
+  };
+  const promoDb = { discount_type: "percent", amount: 1000 };          // 10%
+  const promoUi = { code: "ten", discountType: "percent", amount: 1000 };
+
+  const mine = serverCompute(validateSelection(raw), promoDb);
+  const theirs = clientCompute(raw, "monthly", promoUi);
+
+  assert.equal(mine.chargedToday, mine.launchTotal * 0.9);
+  assert.equal(mine.recurringTotal, mine.orbitMonthly * 0.9);
+  assert.equal(theirs.chargedToday, mine.chargedToday);
+  assert.equal(theirs.recurringTotal, mine.recurringTotal);
+});

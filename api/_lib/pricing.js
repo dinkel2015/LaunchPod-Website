@@ -259,11 +259,17 @@ export function validateSelection(raw, { proposalDiscounts = [] } = {}) {
       path, including postcast/webicast/audit where the Launch step is
       never shown and lengthMin keeps its default of 45.
    2. `launchTotal` and `orbitMonthly` are excluded from `discountable`,
-      so payment-plan and promo discounts never touch the one-time Launch
-      fee or the Orbit retainer.
+      so payment-plan and PropDoc proposal discounts never touch the
+      one-time Launch fee or the Orbit retainer.
 
-   Both are flagged in the handoff notes; changing either is a pricing
-   decision, not a code fix, and must change in portal.html too.
+   Promo codes are the exception (pricing decision, Dec 2026): a promo
+   can lower anything. Its monthly base is Orbit + every Pod/entry
+   product (`promoBase`), and a percent code also takes the same share
+   off the one-time Launch fee. A flat code is a monthly amount and only
+   comes off the recurring charge. Ad spend is a passthrough and is
+   never discounted.
+
+   All of this must change in portal.html too.
 
    `promo` is the row from public.promo_codes (or null) — already
    validated and looked up server-side by the caller.
@@ -324,28 +330,36 @@ export function computePricing(sel, promo = null) {
   const proposalDiscountAmt = discountable * proposalRate;
 
   // Promo comes from the DB, not from PRICING.DISCOUNTS. percent codes
-  // store basis points; flat codes store cents.
+  // store basis points; flat codes store cents. A promo can lower Orbit
+  // as well as the Pods, and a percent code also lowers the Launch fee.
+  const promoBase = orbitMonthly + discountable;
   let promoDiscountAmt = 0;
+  let launchDiscount = 0;
   if (promo) {
-    promoDiscountAmt = promo.discount_type === "percent"
-      ? discountable * (promo.amount / 10000)
-      : promo.amount / 100;
+    if (promo.discount_type === "percent") {
+      promoDiscountAmt = promoBase * (promo.amount / 10000);
+      launchDiscount = path === "launch" ? launchTotal * (promo.amount / 10000) : 0;
+    } else {
+      promoDiscountAmt = promo.amount / 100;
+    }
   }
 
-  // Discounts stack additively (matching the portal preview), but can
-  // never exceed the discountable base — otherwise a generous flat code
-  // on a small package produces a negative charge.
-  const discAmount = Math.min(planDiscountAmt + proposalDiscountAmt + promoDiscountAmt, discountable);
+  // Plan and proposal discounts still only apply to the Pods/entry base.
+  // Everything stacks additively (matching the portal preview) but can
+  // never exceed the promo base, so a generous flat code cannot produce a
+  // negative charge.
+  const baseDiscountAmt = Math.min(planDiscountAmt + proposalDiscountAmt, discountable);
+  const discAmount = Math.min(baseDiscountAmt + promoDiscountAmt, promoBase);
 
   const recurringTotal = orbitMonthly + discountable - discAmount + boostAdSpend;
   const chargedToday = path === "launch"
-    ? launchTotal
+    ? launchTotal - launchDiscount
     : entryOneTime + orbitMonthly + entryMonthly + webMonthly + socialMonthly + productionMonthly + boostMgmt - discAmount + boostAdSpend;
 
   return {
     launchTotal, entryMonthly, entryOneTime, orbitMonthly,
     webMonthly, socialMonthly, productionMonthly, boostMgmt, boostAdSpend,
-    discountable, discAmount,
+    discountable, discAmount, launchDiscount,
     recurringTotal, chargedToday,
     chargedTodayCents: toCents(chargedToday),
     recurringCents:    toCents(recurringTotal),
